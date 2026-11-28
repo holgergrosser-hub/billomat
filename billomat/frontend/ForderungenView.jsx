@@ -74,6 +74,15 @@ const btnStyle = (color, bg) => ({
   background: bg, color, fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap'
 })
 
+// Kontakt antippbar: Telefonnummer wählt, E-Mail öffnet einen Entwurf mit der Rechnungsnummer im Betreff
+const telHref = n => 'tel:' + String(n).replace(/[^\d+]/g, '')
+function telLinks(r) {
+  const nr = [r.telefon, r.mobil].filter(Boolean)
+  if (!nr.length) return null
+  return nr.map((n, i) => <React.Fragment key={i}>{i ? ' · ' : ''}<a href={telHref(n)} style={{ color: 'inherit' }} title="Anrufen">{n}</a></React.Fragment>)
+}
+const mailLink = r => 'mailto:' + String(r.email).trim() + '?subject=' + encodeURIComponent('Rechnung ' + r.rechnungsnummer)
+
 export default function ForderungenView({ adminToken, setAdminToken, setStatus, setError, onHilfe }) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
@@ -315,8 +324,8 @@ export default function ForderungenView({ adminToken, setAdminToken, setStatus, 
                             <div style={{ color: 'var(--text-muted)', fontSize: 11 }}>{r.kundennummer || ''}{r.ansprechpartner ? ` · ${r.ansprechpartner}` : ''}</div>
                           </td>
                           <td style={{ ...td, fontSize: 11 }}>
-                            <div style={{ color: r.email ? 'var(--text-dim)' : 'var(--danger)' }}>{r.email || 'E-Mail fehlt'}</div>
-                            <div style={{ color: 'var(--text-muted)' }}>{[r.telefon, r.mobil].filter(Boolean).join(' · ') || '—'}</div>
+                            <div style={{ color: r.email ? 'var(--text-dim)' : 'var(--danger)' }}>{r.email ? <a href={mailLink(r)} style={{ color: 'inherit' }} title="Mail schreiben">{r.email}</a> : 'E-Mail fehlt'}</div>
+                            <div style={{ color: 'var(--text-muted)' }}>{telLinks(r) || '—'}</div>
                           </td>
                           <td style={{ ...td, textAlign: 'right', color: 'var(--text)', whiteSpace: 'nowrap' }}>
                             {euro(r.offen)}
@@ -391,7 +400,7 @@ export default function ForderungenView({ adminToken, setAdminToken, setStatus, 
                                     <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
                                       <span style={{ fontWeight: 700, color: 'var(--text)' }}>Telefonblatt</span>
                                       {r.kategorie && KATEGORIEN[r.kategorie] && <span style={{ fontSize: 11, color: KATEGORIEN[r.kategorie].color }}>● {KATEGORIEN[r.kategorie].label}</span>}
-                                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{[r.ansprechpartner, r.telefon, r.mobil].filter(Boolean).join(' · ')}</span>
+                                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{r.ansprechpartner}{r.ansprechpartner && telLinks(r) ? ' · ' : ''}{telLinks(r)}</span>
                                     </div>
                                     {box('ZIEL DES ANRUFS', h.ZIEL, 'var(--accent)')}
                                     {box('MÖGLICHER EINSTIEG', h.EINSTIEG ? h.EINSTIEG : null, 'var(--accent2)')}
