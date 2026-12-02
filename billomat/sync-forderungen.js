@@ -8,7 +8,10 @@
  *    offen: Einzelabruf in Billomat → Status (PAID/CANCELED/…), Zahlungen
  *    nach billomat_zahlungen, Rechnung als erledigt markieren.
  * 3. Teilzahlungen offener Rechnungen ebenfalls nach billomat_zahlungen.
- * 4. Lauf in billomat_sync_log protokollieren.
+ * 4. Bezahlte/stornierte Rechnungen der letzten 60 Tage, die noch fehlen, als
+ *    Historie ergänzen (erledigt=true). Ältere Jahre einmalig per
+ *    billomat-sync-now?jahr=JJJJ nachladen.
+ * 5. Lauf in billomat_sync_log protokollieren.
  *
  * Die Sparkasse-Eingänge gleicht Billomat selbst ab – hier wird nur gespiegelt.
  */
@@ -139,6 +142,96 @@ function paymentRows(invoice, payments) {
     }));
 }
 
+/** Alle Seiten einer Billomat-Liste holen, z. B. fetchAll('/api/clients', 'clients', 'client') */
+async function fetchAll(path, container, item, query = {}) {
+  const perPage = 100;
+  let all = [];
+  for (let page = 1; page <= 200; page += 1) {
+    const data = await billomatGetJson({ path, query: { ...query, per_page: perPage, page } });
+    const batch = toArray(data && data[container], item);
+    all = all.concat(batch);
+    const total = Number.parseInt(String(data?.[container]?.['@total'] ?? ''), 10);
+    if (!batch.length || batch.length < perPage) break;
+    if (Number.isFinite(total) && all.length >= total) break;
+  }
+  return all;
+}
+
+function addDays(iso, days) {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Historie: bezahlte und stornierte Rechnungen (Rechnungsdatum von–bis) nach
+ * billomat_rechnungen, Zahlungen nach billomat_zahlungen.
+ * Eingefügt werden nur Rechnungen, die noch NICHT in der Datenbank stehen –
+ * bestehende Zeilen (Mahnstand, Notizen, Abgleich der offenen) bleiben unangetastet.
+ * Alle Zeilen kommen mit erledigt=true, tauchen also nie in der Mahnliste auf.
+ * erledigt_am = Zahlungs- bzw. Rechnungsdatum, damit „Zuletzt bezahlt (60 Tage)“
+ * nicht mit alten Rechnungen geflutet wird.
+ */
+async function syncHistorie({ von, bis, log = () => {} } = {}) {
+  const result = { von, bis: bis || null, gefunden: 0, neu: 0, zahlungen: 0 };
+  const range = { from: von, to: bis };
+
+  let invoices = [];
+  for (const status of ['PAID', 'CANCELED']) {
+    invoices = invoices.concat(await fetchAll('/api/invoices', 'invoices', 'invoice', { ...range, status }));
+  }
+  result.gefunden = invoices.length;
+
+  // Schon vorhandene Rechnungen überspringen
+  const existing = new Set();
+  const ids = invoices.map((inv) => Number(inv.id)).filter(Boolean);
+  for (let i = 0; i < ids.length; i += 200) {
+    const rows = await sb.select('billomat_rechnungen', { select: 'id', id: `in.(${ids.slice(i, i + 200).join(',')})` });
+    for (const r of rows) existing.add(Number(r.id));
+  }
+  const neu = invoices.filter((inv) => inv && inv.id && !existing.has(Number(inv.id)));
+  log(`Historie ${von}${bis ? ' bis ' + bis : ''}: ${invoices.length} bezahlt/storniert in Billomat, ${neu.length} neu`);
+  if (!neu.length) return result;
+
+  // Kunden und Zahlungen gesammelt holen (wenige Abrufe statt einer je Rechnung)
+  const clients = new Map();
+  for (const c of await fetchAll('/api/clients', 'clients', 'client')) clients.set(String(c.id), c);
+  const payTo = bis ? addDays(bis, 365) : undefined;
+  const paymentsByInvoice = new Map();
+  for (const p of await fetchAll('/api/invoice-payments', 'invoice-payments', 'invoice-payment', { from: von, to: payTo })) {
+    const key = String(p.invoice_id || '');
+    if (!paymentsByInvoice.has(key)) paymentsByInvoice.set(key, []);
+    paymentsByInvoice.get(key).push(p);
+  }
+
+  const rows = [];
+  const payRows = [];
+  for (const inv of neu) {
+    const row = rowFromInvoice(inv, clients.get(String(inv.client_id)) || null);
+    // Neue Zeilen: fehlende Kundenfelder als null, damit alle Zeilen gleiche Spalten haben (PostgREST-Sammelinsert)
+    for (const k of ['kundennummer', 'anrede', 'vorname', 'nachname', 'email', 'telefon', 'mobil']) {
+      if (!(k in row)) row[k] = null;
+    }
+    const pays = paymentRows(inv, paymentsByInvoice.get(String(inv.id)) || []);
+    const lastPayDate = pays.map((p) => p.datum).filter(Boolean).sort().pop() || null;
+    row.erledigt = true;
+    row.bezahlt_am = row.status === 'PAID' ? (lastPayDate || row.datum) : null;
+    const erledigtDatum = row.bezahlt_am || row.datum;
+    row.erledigt_am = erledigtDatum ? `${erledigtDatum}T12:00:00Z` : null;
+    rows.push(row);
+    payRows.push(...pays);
+  }
+  for (let i = 0; i < rows.length; i += 100) {
+    await sb.upsert('billomat_rechnungen', rows.slice(i, i + 100), 'id');
+  }
+  for (let i = 0; i < payRows.length; i += 200) {
+    await sb.upsert('billomat_zahlungen', payRows.slice(i, i + 200), 'id');
+  }
+  result.neu = rows.length;
+  result.zahlungen = payRows.length;
+  return result;
+}
+
 async function syncForderungen({ log = () => {} } = {}) {
   const started = new Date();
   const result = { ok: true, stand: started.toISOString().slice(0, 10), anzahl_offen: 0, neu: 0, aktualisiert: 0, bezahlt: 0, erledigt: [], fehler: null };
@@ -212,6 +305,10 @@ async function syncForderungen({ log = () => {} } = {}) {
       result.erledigt.push({ rechnungsnummer: dbRow.rechnungsnummer, status, bezahlt_am: patch.bezahlt_am });
       log(`${dbRow.rechnungsnummer}: ${status}${patch.bezahlt_am ? ' am ' + patch.bezahlt_am : ''}`);
     }
+
+    // 4) Historie: bezahlte/stornierte Rechnungen der letzten 60 Tage, die nie offen in der DB standen
+    const historie = await syncHistorie({ von: addDays(result.stand, -60), log });
+    result.historie_neu = historie.neu;
   } catch (e) {
     result.ok = false;
     result.fehler = e.message || String(e);
@@ -235,4 +332,4 @@ async function syncForderungen({ log = () => {} } = {}) {
   return result;
 }
 
-module.exports = { syncForderungen };
+module.exports = { syncForderungen, syncHistorie };
